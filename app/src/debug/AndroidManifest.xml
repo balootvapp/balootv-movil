@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Solo la debug: herramientas para limpiar después de probar con Trakt real. Solo adb puede llamarlas (DUMP). -->
+<!-- También: http sin cifrar, para probar el actualizador con un servidor de versiones falso en el ordenador. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application android:usesCleartextTraffic="true">
+        <receiver
+            android:name=".trakt.DeshacerVisto"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <receiver
+            android:name=".reproductor.CargarCuenta"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+
+</manifest>

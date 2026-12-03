@@ -1,0 +1,1 @@
+Reproductor multimedia de código abierto para móvil y tablet Android. La versión de móvil de BalooTV, un fork de NuvioTV pensado para ver en castellano.
