@@ -1,0 +1,105 @@
+package app.balootv.movil.dominio
+
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import java.time.Instant
+import java.time.LocalDate
+import kotlin.math.roundToInt
+
+/**
+ * Un episodio en la numeración de Trakt (la de las escrituras) y, si Trakt la da, su duración. La etiqueta, «T2 · E4»,
+ * como la tele; donde la tele lo numera distinto, Seguir viendo enseña el suyo (`RepositorioEpisodios.enLaTele`).
+ */
+@Serializable
+data class Episodio(val temporada: Int, val numero: Int, val nombre: String?, val duracionMin: Int?) {
+    val etiqueta: String get() = etiquetaEpisodio(temporada, numero)
+}
+
+/**
+ * Algo a medias en Trakt (`sync/playback`). `progreso` va de 0 a 1 (Trakt lo da en tanto por ciento). [playbackId] es
+ * la entrada de lo que se enseña (el episodio más reciente de una serie) y [playbackIds], todas las del título: lo que
+ * borra «Quitar de Seguir viendo». Lo guardado antes de la 0.5.0 no los tiene.
+ */
+@Serializable
+data class EnCurso(
+    val titulo: Titulo,
+    val episodio: Episodio?,
+    val progreso: Float,
+    @Serializable(with = InstanteIso::class) val pausadoEn: Instant,
+    val playbackId: Long? = null,
+    val playbackIds: List<Long> = emptyList(),
+) {
+    /**
+     * Los minutos que quedan, de la duración del episodio o, si no, del título; null si no se sabe. Menos de un minuto
+     * es 0 aunque al redondear diera 1, como en la tele (`TerminaALas.minutosQueda`).
+     */
+    fun restanteMin(): Int? {
+        val duracion = episodio?.duracionMin ?: titulo.duracionMin ?: return null
+        val queda = duracion * (1 - progreso)
+        return if (queda < 1) 0 else queda.roundToInt()
+    }
+
+    /** Lo que la tele reanuda (`WatchProgress.isInProgress`): del 2 % al 90 %, sin llegar; fuera, empieza desde 0. */
+    fun empezado(): Boolean = progreso >= EMPEZADO && progreso < ACABADO
+}
+
+private const val EMPEZADO = 0.02f
+private const val ACABADO = 0.90f
+
+/** Lo último visto (`sync/history`): de una serie, el episodio más reciente. */
+@Serializable
+data class Visto(val titulo: Titulo, val episodio: Episodio?, @Serializable(with = InstanteIso::class) val vistoEn: Instant)
+
+/** Un título de la lista de seguimiento de Trakt. */
+@Serializable
+data class Pendiente(val titulo: Titulo, @Serializable(with = InstanteIso::class) val anadidoEn: Instant)
+
+/** Un episodio que se emite en los próximos siete días (`calendars/my/shows`). */
+@Serializable
+data class EpisodioSemana(
+    val titulo: Titulo,
+    val episodio: Episodio,
+    @Serializable(with = InstanteIso::class) val emision: Instant,
+    /** [episodio] como lo numera la tele, si se sabe y es otro; lo que se enseña. Las escrituras van con [episodio]. */
+    val enTele: Episodio? = null,
+) {
+    /** Lo que se lee en pantalla: el de la tele si se sabe; si no, el de Trakt. */
+    val ensenado: Episodio get() = enTele ?: episodio
+
+    /** Un episodio de una serie, en la numeración de Trakt. */
+    val claveEpisodio: String get() = "${titulo.clave}:${episodio.temporada}x${episodio.numero}"
+}
+
+/**
+ * Lo que enseña Inicio, tal y como quedó en Room la última vez que se pudo hablar con Trakt. [vistoHasta] es de donde
+ * sale el siguiente episodio de cada serie en Seguir viendo (C8).
+ */
+data class Inicio(
+    val enCurso: List<EnCurso>,
+    val semana: List<EpisodioSemana>,
+    val ultimos: List<Visto>,
+    val actualizadoEn: Instant,
+    val sinConexion: Boolean,
+    val vistoHasta: List<VistoHasta> = emptyList(),
+)
+
+/** Cuándo se guardó algo de Trakt por última vez y si el último intento de refrescarlo se quedó sin red. */
+data class Guardado(val actualizadoEn: Instant, val sinConexion: Boolean)
+
+/** `Instant` como texto ISO 8601 en UTC, igual que las fechas de Trakt. */
+object InstanteIso : KSerializer<Instant> {
+    override val descriptor = PrimitiveSerialDescriptor("Instante", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: Instant) = encoder.encodeString(value.toString())
+    override fun deserialize(decoder: Decoder): Instant = Instant.parse(decoder.decodeString())
+}
+
+/** `LocalDate` como texto ISO (`2026-10-31`), igual que las fechas de TMDB. */
+object FechaIso : KSerializer<LocalDate> {
+    override val descriptor = PrimitiveSerialDescriptor("Fecha", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: LocalDate) = encoder.encodeString(value.toString())
+    override fun deserialize(decoder: Decoder): LocalDate = LocalDate.parse(decoder.decodeString())
+}

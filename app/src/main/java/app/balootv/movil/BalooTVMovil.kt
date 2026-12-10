@@ -1,0 +1,50 @@
+package app.balootv.movil
+
+import android.app.Application
+import androidx.hilt.work.HiltWorkerFactory
+import androidx.work.Configuration
+import dagger.hilt.android.HiltAndroidApp
+import app.balootv.cerebro.fuentes.Origenes
+import app.balootv.movil.datos.OperacionPendienteDao
+import app.balootv.movil.descargas.RepositorioDescargas
+import app.balootv.movil.reproductor.AlmacenFuentes
+import app.balootv.movil.reproductor.ClaveServicio
+import app.balootv.movil.trakt.ProgramadorSubida
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+/**
+ * Aplicación de BalooTV en el móvil: punto de entrada de Hilt. WorkManager se crea aquí con la fábrica de Hilt (en el
+ * manifest se quita su arranque automático) y, al abrir, se programa la subida si quedó algo por subir y siguen
+ * las descargas que quedaron a medias.
+ */
+@HiltAndroidApp
+class BalooTVMovil : Application(), Configuration.Provider {
+
+    @Inject lateinit var fabricaTrabajos: HiltWorkerFactory
+    // El DAO y no la cola: al arrancar no hace falta montar el cliente de Trakt en el hilo principal.
+    @Inject lateinit var operaciones: OperacionPendienteDao
+    @Inject lateinit var subida: ProgramadorSubida
+    @Inject lateinit var claveServicio: ClaveServicio
+    @Inject lateinit var fuentes: AlmacenFuentes
+    @Inject lateinit var descargas: RepositorioDescargas
+
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder().setWorkerFactory(fabricaTrabajos).build()
+
+    override fun onCreate() {
+        // Antes que nada del motor: la lista de orígenes configurable al compilar.
+        Origenes.fijar(Origenes.leer(BuildConfig.ORIGENES))
+        super.onCreate()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            claveServicio.cargar()
+            fuentes.cargar()
+            if (operaciones.porSubir() > 0) subida.programar()
+            // Lo que quedó a medias o en cola (la app se cerró, el móvil se reinició) sigue bajando.
+            descargas.seguirSiHace()
+        }
+    }
+}

@@ -1,0 +1,149 @@
+package app.balootv.movil.dominio
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import java.time.Instant
+
+/**
+ * Una escritura en Trakt que espera en la cola (`ColaEscrituras`), guardada en Room como JSON. Todas son
+ * idempotentes: repetir una ya hecha no cambia nada en Trakt.
+ */
+@Serializable
+sealed interface Operacion {
+    val tipo: Tipo
+    val tmdbId: Int
+
+    /** La de `Titulo.clave` y `Apuntado.clave`: las operaciones de un mismo título se ordenan y sustituyen por ella. */
+    val clave: String get() = "${tipo.name}:${Ids(tmdbId).clave}"
+
+    fun aJson(): String = json.encodeToString(serializer(), this)
+
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+
+        /** null si el JSON es de una versión que ya no existe. */
+        fun desdeJson(texto: String): Operacion? =
+            try {
+                json.decodeFromString(serializer(), texto)
+            } catch (_: SerializationException) {
+                null
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+    }
+}
+
+/** Apuntar en Mi lista: la lista de seguimiento de Trakt (la misma que la tele). Un solo paso. */
+@Serializable
+@SerialName("pendiente")
+data class AnadirPendiente(override val tipo: Tipo, override val tmdbId: Int) : Operacion
+
+/** Quitar un título de la lista de seguimiento. */
+@Serializable
+@SerialName("quitar")
+data class Quitar(override val tipo: Tipo, override val tmdbId: Int) : Operacion
+
+/**
+ * Una película vista, al historial de Trakt. Las series no: apuntaría todos sus episodios. Con [respaldo], es la
+ * del reproductor cuando el «stop» de Trakt no tuvo respuesta: antes de subirla se mira si Trakt ya la tiene.
+ */
+@Serializable
+@SerialName("visto")
+data class MarcarVisto(
+    override val tipo: Tipo,
+    override val tmdbId: Int,
+    @Serializable(with = InstanteIso::class) val vistoEn: Instant,
+    val respaldo: Boolean = false,
+) : Operacion {
+    init {
+        require(tipo == Tipo.PELICULA) { "Solo las películas van al historial" }
+    }
+}
+
+/**
+ * Quitar un título de «Seguir viendo»: `DELETE sync/playback/{id}` de cada una de sus entradas ([playbackIds]; cada
+ * borrada sale de la lista al momento, así que al reanudar no se repite) y, en una serie con [ocultarSerie], además
+ * `POST users/hidden/progress_watched`, para que deje de salir en el progreso de Trakt y en la tele ([ocultada]).
+ */
+@Serializable
+@SerialName("quitar_seguir")
+data class QuitarDeSeguirViendo(
+    override val tipo: Tipo,
+    override val tmdbId: Int,
+    val playbackIds: List<Long>,
+    val ocultarSerie: Boolean,
+    val ocultada: Boolean = false,
+) : Operacion {
+    init {
+        require(tipo == Tipo.SERIE || !ocultarSerie) { "Solo se oculta el progreso de una serie" }
+    }
+}
+
+/** Un episodio visto (numeración de Trakt), al historial de Trakt. [respaldo], como en [MarcarVisto]. */
+@Serializable
+@SerialName("visto_episodio")
+data class MarcarEpisodioVisto(
+    override val tmdbId: Int,
+    val temporada: Int,
+    val episodio: Int,
+    @Serializable(with = InstanteIso::class) val vistoEn: Instant,
+    val respaldo: Boolean = false,
+) : Operacion {
+    override val tipo: Tipo get() = Tipo.SERIE
+}
+
+/**
+ * Quitar un título del historial de Trakt (`sync/history/remove`): la película, o todos los episodios vistos de la
+ * serie. Lo contrario de [MarcarVisto], [MarcarSerieVista] y [MarcarEpisodioVisto].
+ */
+@Serializable
+@SerialName("no_visto")
+data class QuitarVisto(override val tipo: Tipo, override val tmdbId: Int) : Operacion
+
+/**
+ * Quitar del historial de Trakt una sola vez que se vio algo ([idHistorial], el `id` de `sync/history`), desde la
+ * pantalla de Historial. No cambia si el título está visto en la cola ([vistoEnCola]): otras veces pueden
+ * quedar. Su clave es la de esa vez, para no frenar ni marcar «sin subir» lo demás del título.
+ */
+@Serializable
+@SerialName("quitar_historial")
+data class QuitarDelHistorial(override val tipo: Tipo, override val tmdbId: Int, val idHistorial: Long) : Operacion {
+    override val clave: String get() = "historial:$idHistorial"
+}
+
+/**
+ * De las [operaciones] en cola, en su orden, el último cambio de visto de cada `Titulo.clave`: true si es marcarlo
+ * visto, false si es [QuitarVisto]. Trakt aún no lo sabe; el móvil, sí.
+ */
+fun vistoEnCola(operaciones: List<Operacion>): Map<String, Boolean> = operaciones
+    .filter { it is QuitarVisto || it is MarcarVisto || it is MarcarSerieVista || it is MarcarEpisodioVisto }
+    .groupBy { it.clave }
+    .mapValues { it.value.last() !is QuitarVisto }
+
+/** Las claves marcadas como no vistas que aún esperan en la cola: Trakt todavía las da por vistas. */
+fun desmarcadas(operaciones: List<Operacion>): Set<String> = vistoEnCola(operaciones).filterValues { !it }.keys
+
+/**
+ * Devolver una serie oculta (Ajustes › Series ocultas): sale de las ocultas del progreso y de las abandonadas en Trakt,
+ * y vuelve a «Seguir viendo» aquí y en la tele.
+ */
+@Serializable
+@SerialName("devolver_serie")
+data class DevolverSerie(override val tmdbId: Int) : Operacion {
+    override val tipo: Tipo get() = Tipo.SERIE
+}
+
+/**
+ * Una serie entera vista: al historial sin temporadas, y Trakt marca todos los episodios emitidos. Se pide
+ * explícitamente desde la hoja, así que aquí esa regla no vale.
+ */
+@Serializable
+@SerialName("visto_serie")
+data class MarcarSerieVista(
+    override val tmdbId: Int,
+    @Serializable(with = InstanteIso::class) val vistoEn: Instant,
+) : Operacion {
+    override val tipo: Tipo get() = Tipo.SERIE
+}
