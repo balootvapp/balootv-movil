@@ -1,0 +1,494 @@
+package app.balootv.movil.reproductor
+
+import android.app.Activity
+import android.content.Context
+import android.media.AudioManager
+import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.view.View
+import android.view.ViewGroup
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
+import app.balootv.cerebro.reproduccion.Oferta
+import app.balootv.movil.dominio.TerminaALas
+import app.balootv.movil.ui.componentes.BotonPrincipal
+import app.balootv.movil.ui.componentes.BotonSecundario
+import app.balootv.movil.ui.componentes.Escena
+import app.balootv.movil.ui.componentes.Icono
+import app.balootv.movil.ui.componentes.Iconos
+import app.balootv.movil.ui.componentes.translucido
+import app.balootv.movil.ui.tema.Colores
+import app.balootv.movil.ui.tema.Formas
+import app.balootv.movil.ui.tema.Movimiento
+import app.balootv.movil.ui.tema.Texto
+import kotlinx.coroutines.delay
+import java.time.LocalTime
+
+private enum class Ajuste { BRILLO, VOLUMEN }
+
+/**
+ * El reproductor táctil (Cristal §5, «Reproductor»): el vídeo a pantalla completa y, al tocar, los controles sobre un
+ * velo. Un toque enseña u oculta; doble toque a un lado salta 10 s; arrastrar arriba y abajo en la mitad izquierda
+ * cambia el brillo y en la derecha el volumen (lejos de los bordes, que son del sistema). El candado deja la pantalla
+ * sin gestos.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+fun PantallaReproductor(vm: ReproductorViewModel, onSalir: () -> Unit, onPantallaEncendida: (Boolean) -> Unit) {
+    val e by vm.estado.collectAsStateWithLifecycle()
+    val contexto = LocalContext.current
+    val densidad = LocalDensity.current
+    var controles by remember { mutableStateOf(true) }
+    var bloqueado by remember { mutableStateOf(false) }
+    var candado by remember { mutableStateOf(false) }
+    var toques by remember { mutableIntStateOf(0) }
+    var salto by remember { mutableStateOf<Gestos.Lado?>(null) }
+    var saltos by remember { mutableIntStateOf(0) }
+    var ajuste by remember { mutableStateOf<Ajuste?>(null) }
+    var nivel by remember { mutableFloatStateOf(0f) }
+    var hoja by remember { mutableStateOf<HojaReproductor?>(null) }
+
+    BackHandler { if (hoja != null) hoja = null else onSalir() }
+    val encendida = e.reproduciendo || e.cargando
+    LaunchedEffect(encendida) { onPantallaEncendida(encendida) }
+
+    // Los controles se esconden solos a los 3,5 s mientras suena y no se toca nada.
+    LaunchedEffect(controles, e.reproduciendo, toques, hoja) {
+        if (controles && e.reproduciendo && hoja == null) {
+            delay(3_500)
+            controles = false
+        }
+    }
+    LaunchedEffect(candado, toques) { if (candado) { delay(2_500); candado = false } }
+    LaunchedEffect(salto, saltos) { if (salto != null) { delay(650); salto = null; saltos = 0 } }
+    LaunchedEffect(ajuste, nivel) { if (ajuste != null) { delay(900); ajuste = null } }
+
+    val audio = remember { contexto.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val actividad = contexto as? Activity
+    val margen = with(densidad) { 40.dp.toPx() }
+    val brillo = rememberUpdatedState(actividad)
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(
+            factory = { c ->
+                PlayerView(c).apply {
+                    useController = false
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    setKeepContentOnPlayerReset(true)
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    player = vm.reproductor
+                    // Subtítulos propios en el sitio de los del PlayerView, que se ocultan: así se quita la propaganda.
+                    subtitleView?.let { suyos ->
+                        val padre = suyos.parent as ViewGroup
+                        val nuestros = SubtitleView(c)
+                        padre.addView(nuestros, padre.indexOfChild(suyos) + 1, suyos.layoutParams)
+                        suyos.visibility = View.GONE
+                        val oyente = SubtitulosSinPublicidad(nuestros)
+                        vm.reproductor.addListener(oyente)
+                        tag = oyente
+                    }
+                }
+            },
+            onRelease = { pv -> (pv.tag as? Player.Listener)?.let(vm.reproductor::removeListener) },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        // Antes de que haya imagen: la escena de la carátula, como en la ficha.
+        if (e.fase !is Fase.Reproduciendo) {
+            Escena(e.fondo, Modifier.fillMaxSize())
+        }
+
+        // Los gestos, debajo de los controles.
+        Box(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(bloqueado) {
+                    detectTapGestures(
+                        onTap = {
+                            toques++
+                            if (bloqueado) candado = true else controles = !controles
+                        },
+                        onDoubleTap = { p ->
+                            if (bloqueado || e.fase !is Fase.Reproduciendo) return@detectTapGestures
+                            val lado = Gestos.lado(p.x, size.width.toFloat())
+                            vm.saltar(if (lado == Gestos.Lado.IZQUIERDA) -ReproductorViewModel.SALTO else ReproductorViewModel.SALTO)
+                            saltos = if (salto == lado) saltos + 1 else 1
+                            salto = lado
+                        },
+                    )
+                }
+                .pointerInput(bloqueado) {
+                    if (bloqueado) return@pointerInput
+                    var valido = false
+                    detectVerticalDragGestures(
+                        onDragStart = { p ->
+                            valido = Gestos.arrastreValido(p.x, p.y, size.width.toFloat(), size.height.toFloat(), margen)
+                            if (!valido) return@detectVerticalDragGestures
+                            if (Gestos.lado(p.x, size.width.toFloat()) == Gestos.Lado.IZQUIERDA) {
+                                ajuste = Ajuste.BRILLO
+                                nivel = brilloActual(brillo.value)
+                            } else {
+                                ajuste = Ajuste.VOLUMEN
+                                nivel = audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() /
+                                    audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                            }
+                        },
+                        onVerticalDrag = { cambio, dy ->
+                            if (!valido) return@detectVerticalDragGestures
+                            cambio.consume()
+                            nivel = Gestos.nivel(nivel, dy, size.height.toFloat())
+                            when (ajuste) {
+                                Ajuste.BRILLO -> brillo.value?.window?.let { w ->
+                                    w.attributes = w.attributes.apply { screenBrightness = nivel.coerceAtLeast(0.01f) }
+                                }
+                                Ajuste.VOLUMEN -> {
+                                    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, (nivel * max).toInt(), 0)
+                                }
+                                null -> Unit
+                            }
+                        },
+                    )
+                },
+        )
+
+        if (e.cargando && e.fase is Fase.Reproduciendo) {
+            CircularProgressIndicator(Modifier.align(Alignment.Center).size(48.dp), color = Colores.Texto)
+        }
+
+        // Doble toque: «−10 s» o «+10 s» en su lado.
+        salto?.let { lado ->
+            val texto = (if (lado == Gestos.Lado.IZQUIERDA) "−" else "+") + "${10 * saltos} s"
+            Box(
+                Modifier.align(if (lado == Gestos.Lado.IZQUIERDA) Alignment.CenterStart else Alignment.CenterEnd)
+                    .padding(horizontal = 72.dp)
+                    .translucido(CircleShape)
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icono(if (lado == Gestos.Lado.IZQUIERDA) Iconos.Atrasar else Iconos.Adelantar, null)
+                    Texto(texto, estilo = MaterialTheme.typography.titleMedium)
+                }
+            }
+        }
+
+        // Brillo o volumen mientras se arrastra.
+        ajuste?.let { a ->
+            Row(
+                Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(top = 24.dp)
+                    .translucido(CircleShape).padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icono(if (a == Ajuste.BRILLO) Iconos.Brillo else Iconos.Volumen, if (a == Ajuste.BRILLO) "Brillo" else "Volumen")
+                LinearProgressIndicator(
+                    progress = { nivel },
+                    modifier = Modifier.width(160.dp),
+                    color = Colores.Texto,
+                    trackColor = Colores.Texto3,
+                    drawStopIndicator = {},
+                )
+            }
+        }
+
+        // Controles.
+        AnimatedVisibility(
+            visible = controles && !bloqueado && e.fase is Fase.Reproduciendo,
+            enter = fadeIn(Movimiento.transicion()),
+            exit = fadeOut(Movimiento.transicion()),
+        ) {
+            Controles(
+                e = e,
+                onSalir = onSalir,
+                onAlternar = { vm.alternar(); toques++ },
+                onSaltar = { vm.saltar(it); toques++ },
+                onIrA = { vm.irA(it); toques++ },
+                onHoja = { hoja = it },
+                onBloquear = { bloqueado = true; controles = false },
+            )
+        }
+
+        // Candado: con la pantalla bloqueada, un toque lo enseña.
+        AnimatedVisibility(
+            visible = bloqueado && candado,
+            enter = fadeIn(Movimiento.transicion()),
+            exit = fadeOut(Movimiento.transicion()),
+            modifier = Modifier.align(Alignment.CenterStart).windowInsetsPadding(WindowInsets.safeDrawing).padding(24.dp),
+        ) {
+            FilledIconButton(
+                onClick = { bloqueado = false; candado = false; controles = true },
+                modifier = Modifier.size(56.dp),
+                colors = IconButtonDefaults.filledIconButtonColors(containerColor = Colores.Elegido, contentColor = Colores.SobreElegido),
+            ) { Icono(Iconos.Desbloquear, "Desbloquear la pantalla", color = Colores.SobreElegido) }
+        }
+
+        // Saltar intro / siguiente episodio, abajo a la derecha (por encima de la barra si está a la vista).
+        if (e.fase is Fase.Reproduciendo && !bloqueado) {
+            OfertaReproductor(
+                oferta = e.oferta,
+                onPulsar = vm::ofertaPulsada,
+                onDescartar = vm::descartarSiguiente,
+                modifier = Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(end = 24.dp, bottom = if (controles) 112.dp else 32.dp),
+            )
+        }
+
+        when (val f = e.fase) {
+            Fase.Buscando, Fase.Preparando -> Espera(e, f == Fase.Buscando, onSalir)
+            is Fase.Fallo -> Fallo(
+                e, f, onReintentar = vm::reintentar, onCambiar = { hoja = HojaReproductor.FUENTES }, onSalir = onSalir,
+                onVose = e.vose.firstOrNull()?.let { v -> { vm.cambiarFuente(v) } },
+            )
+            Fase.Reproduciendo -> Unit
+        }
+
+        HojasReproductor(
+            hoja = hoja,
+            e = e,
+            onCerrar = { hoja = null },
+            onAudio = { vm.elegirAudio(it); hoja = null },
+            onSubtitulos = { vm.elegirSubtitulos(it); hoja = null },
+            onFuente = { vm.cambiarFuente(it); hoja = null },
+            onAdelantar = vm::adelantarSubtitulos,
+            onRetrasar = vm::retrasarSubtitulos,
+            onRestablecer = vm::restablecerSubtitulos,
+        )
+    }
+}
+
+private fun brilloActual(a: Activity?): Float {
+    val propio = a?.window?.attributes?.screenBrightness ?: -1f
+    if (propio >= 0) return propio
+    val sistema = runCatching { Settings.System.getInt(a?.contentResolver, Settings.System.SCREEN_BRIGHTNESS) }.getOrDefault(128)
+    return (sistema / 255f).coerceIn(0f, 1f)
+}
+
+@Composable
+private fun Controles(
+    e: EstadoReproductor,
+    onSalir: () -> Unit,
+    onAlternar: () -> Unit,
+    onSaltar: (Long) -> Unit,
+    onIrA: (Long) -> Unit,
+    onHoja: (HojaReproductor) -> Unit,
+    onBloquear: () -> Unit,
+) {
+    val velo = MaterialTheme.colorScheme.scrim
+    Box(Modifier.fillMaxSize()) {
+        // Velo arriba y abajo para leer sobre cualquier imagen.
+        Box(Modifier.fillMaxWidth().height(140.dp).align(Alignment.TopCenter).background(Brush.verticalGradient(listOf(velo, Color.Transparent))))
+        Box(Modifier.fillMaxWidth().height(180.dp).align(Alignment.BottomCenter).background(Brush.verticalGradient(listOf(Color.Transparent, velo))))
+
+        Row(
+            Modifier.fillMaxWidth().align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onSalir) { Icono(Iconos.Atras, "Volver") }
+            Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                Texto(e.titulo, estilo = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val pie = listOfNotNull(e.subtitulo, e.fuente).joinToString(" · ")
+                if (pie.isNotEmpty()) Texto(pie, color = Colores.Texto2, estilo = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (e.fuentes.size > 1) IconButton(onClick = { onHoja(HojaReproductor.FUENTES) }) { Icono(Iconos.CambiarFuente, "Cambiar fuente") }
+            IconButton(onClick = { onHoja(HojaReproductor.AUDIO) }) {
+                Icono(Iconos.Audio, "Audio", color = if (e.audios.size > 1) Colores.Texto else Colores.Texto3)
+            }
+            IconButton(onClick = { onHoja(HojaReproductor.SUBTITULOS) }) { Icono(Iconos.Subtitulos, "Subtítulos") }
+        }
+
+        Row(
+            Modifier.align(Alignment.Center),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(40.dp),
+        ) {
+            IconButton(onClick = { onSaltar(-ReproductorViewModel.SALTO) }, modifier = Modifier.size(56.dp)) {
+                Icono(Iconos.Atrasar, "Atrasar 10 segundos", tamano = 36.dp)
+            }
+            FilledIconButton(
+                onClick = onAlternar,
+                modifier = Modifier.size(72.dp),
+                colors = IconButtonDefaults.filledIconButtonColors(containerColor = Colores.Elegido, contentColor = Colores.SobreElegido),
+            ) {
+                Icono(if (e.reproduciendo) Iconos.Pausa else Iconos.Reproducir, if (e.reproduciendo) "Pausa" else "Reproducir", color = Colores.SobreElegido, tamano = 36.dp)
+            }
+            IconButton(onClick = { onSaltar(ReproductorViewModel.SALTO) }, modifier = Modifier.size(56.dp)) {
+                Icono(Iconos.Adelantar, "Adelantar 10 segundos", tamano = 36.dp)
+            }
+        }
+
+        Column(
+            Modifier.fillMaxWidth().align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+        ) {
+            var arrastrando by remember { mutableStateOf<Float?>(null) }
+            val total = e.duracionMs.coerceAtLeast(1)
+            val valor = arrastrando ?: (e.posicionMs.toFloat() / total)
+            Slider(
+                value = valor.coerceIn(0f, 1f),
+                onValueChange = { arrastrando = it },
+                onValueChangeFinished = {
+                    arrastrando?.let { onIrA((it * total).toLong()) }
+                    arrastrando = null
+                },
+                colors = SliderDefaults.colors(
+                    thumbColor = Colores.Elegido,
+                    activeTrackColor = Colores.Elegido,
+                    inactiveTrackColor = Colores.Texto3,
+                ),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val pos = arrastrando?.let { (it * total).toLong() } ?: e.posicionMs
+                Texto("${Gestos.tiempo(pos)} / ${Gestos.tiempo(e.duracionMs)}", estilo = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.weight(1f))
+                val quedaMin = ((e.duracionMs - pos) / 60_000).toInt()
+                if (e.duracionMs > 0) {
+                    Texto(
+                        "Termina a las " + TerminaALas.hora(TerminaALas.fin(quedaMin, LocalTime.now())),
+                        color = Colores.Texto2,
+                        estilo = MaterialTheme.typography.labelLarge,
+                    )
+                }
+                IconButton(onClick = onBloquear) { Icono(Iconos.Bloquear, "Bloquear la pantalla") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfertaReproductor(oferta: Oferta, onPulsar: () -> Unit, onDescartar: () -> Unit, modifier: Modifier) {
+    AnimatedVisibility(
+        visible = oferta != Oferta.Ninguna,
+        enter = fadeIn(Movimiento.transicion()),
+        exit = fadeOut(Movimiento.transicion()),
+        modifier = modifier,
+    ) {
+        when (oferta) {
+            is Oferta.Saltar -> BotonPrincipal(oferta.texto, onPulsar)
+            is Oferta.Siguiente -> Column(
+                Modifier.widthIn(max = 320.dp).translucido(RoundedCornerShape(Formas.Grande), conTexto = true).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Texto("Siguiente episodio en ${oferta.segundos} s", estilo = MaterialTheme.typography.titleMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BotonPrincipal("Ver ahora", onPulsar, icono = Iconos.Reproducir)
+                    BotonSecundario("Cancelar", onDescartar)
+                }
+            }
+            Oferta.Ninguna -> Unit
+        }
+    }
+}
+
+@Composable
+private fun Espera(e: EstadoReproductor, buscando: Boolean, onSalir: () -> Unit) {
+    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        IconButton(onClick = onSalir, modifier = Modifier.padding(8.dp)) { Icono(Iconos.Atras, "Volver") }
+        Column(
+            Modifier.align(Alignment.Center).padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Texto(e.titulo, estilo = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center, maxLines = 2)
+            e.subtitulo?.let { Texto(it, color = Colores.Texto2, estilo = MaterialTheme.typography.bodyLarge) }
+            Spacer(Modifier.height(8.dp))
+            CircularProgressIndicator(Modifier.size(36.dp), color = Colores.Texto)
+            Texto(
+                if (buscando) "Buscando la mejor fuente en castellano…" else (e.fuente ?: "Preparando el vídeo…"),
+                color = Colores.Texto2,
+                estilo = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+@Composable
+private fun Fallo(
+    e: EstadoReproductor,
+    f: Fase.Fallo,
+    onReintentar: () -> Unit,
+    onCambiar: () -> Unit,
+    onSalir: () -> Unit,
+    onVose: (() -> Unit)? = null,
+) {
+    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        IconButton(onClick = onSalir, modifier = Modifier.padding(8.dp)) { Icono(Iconos.Atras, "Volver") }
+        Column(
+            Modifier.align(Alignment.Center).widthIn(max = 520.dp).padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icono(Iconos.Error, null, tamano = 36.dp, color = Colores.Texto2)
+            Texto(e.titulo + (e.subtitulo?.let { " · $it" } ?: ""), estilo = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, maxLines = 2)
+            Texto(f.causa, color = Colores.Texto2, estilo = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(4.dp))
+            // Sin castellano: la versión original en caché, con subtítulos en castellano.
+            onVose?.let {
+                BotonPrincipal("Ver en versión original", it, pie = "Subtítulos en castellano", icono = Iconos.Reproducir)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (f.cambiar) BotonPrincipal("Cambiar fuente", onCambiar, icono = Iconos.CambiarFuente)
+                if (f.cambiar) BotonSecundario("Reintentar", onReintentar, icono = Iconos.Reintentar)
+                else BotonPrincipal("Reintentar", onReintentar, icono = Iconos.Reintentar)
+            }
+        }
+    }
+}
