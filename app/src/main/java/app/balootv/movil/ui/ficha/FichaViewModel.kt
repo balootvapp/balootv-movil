@@ -1,0 +1,282 @@
+package app.balootv.movil.ui.ficha
+
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.navigation.toRoute
+import dagger.hilt.android.lifecycle.HiltViewModel
+import app.balootv.movil.EstadoForzado
+import app.balootv.movil.datos.ApuntadoDao
+import app.balootv.movil.datos.aDominio
+import app.balootv.movil.dominio.AccionesLista
+import app.balootv.movil.dominio.EnCurso
+import app.balootv.movil.dominio.Apuntado
+import app.balootv.movil.dominio.EstadoApuntado
+import app.balootv.movil.dominio.Guardado
+import app.balootv.movil.dominio.Ids
+import app.balootv.movil.dominio.Pendiente
+import app.balootv.movil.dominio.Reloj
+import app.balootv.movil.dominio.Poscreditos
+import app.balootv.movil.dominio.Saga
+import app.balootv.movil.dominio.Sagas
+import app.balootv.movil.dominio.Tipo
+import app.balootv.movil.dominio.Titulo
+import app.balootv.movil.dominio.aunNoLeida
+import app.balootv.movil.tmdb.ColeccionTmdb
+import app.balootv.movil.tmdb.RepositorioPoscreditos
+import app.balootv.movil.tmdb.RepositorioSagas
+import app.balootv.movil.tmdb.RepositorioTitulos
+import app.balootv.movil.dominio.Servicio
+import app.balootv.movil.trakt.EstadoCuenta
+import app.balootv.movil.trakt.ColaEscrituras
+import app.balootv.movil.trakt.RepositorioIdeas
+import app.balootv.movil.trakt.RepositorioTrakt
+import app.balootv.movil.ui.Ruta
+import app.balootv.movil.episodios.RepositorioNotas
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.time.ZoneId
+import javax.inject.Inject
+
+sealed interface EstadoFicha {
+    data object Cargando : EstadoFicha
+
+    /**
+     * La ficha de TMDB con lo que se sabe de ella en la lista: [apuntado] es lo apuntado en el móvil si sigue pendiente;
+     * [enPendientes], si está en Mi lista; [aviso], por qué no se puede apuntar ni quitar (sin Trakt o con la sesión
+     * caducada).
+     */
+    data class Datos(
+        val titulo: Titulo,
+        val apuntado: Apuntado?,
+        val enPendientes: Boolean,
+        val aviso: AvisoTrakt? = null,
+        val enCurso: EnCurso? = null,
+    ) : EstadoFicha
+
+    /** TMDB no ha dado la ficha y no estaba en la caché (sin red o un id que no existe: TMDB no distingue aquí). */
+    data class Error(val mensaje: String) : EstadoFicha
+}
+
+enum class AvisoTrakt { SIN_VINCULAR, CADUCADA }
+
+/**
+ * La ficha de un título. La ficha sale de la caché de TMDB (7 días); si está en Mi lista, de lo
+ * guardado de Trakt y de lo apuntado en el móvil, unidos por `Titulo.clave` como en Mi lista: lo visto o quitado en el
+ * móvil manda sobre lo que Trakt aún tenga mientras su baja espera en la cola, y lo apuntado aquí está en Mi lista hasta
+ * que una lectura de Trakt posterior diga lo contrario. Tras apuntar, [apuntada] enciende el aviso.
+ */
+@HiltViewModel
+class FichaViewModel(
+    private val tipo: Tipo,
+    private val tmdbId: Int,
+    private val titulos: RepositorioTitulos,
+    repo: RepositorioTrakt,
+    apuntados: ApuntadoDao,
+    private val acciones: AccionesLista,
+    cola: ColaEscrituras,
+    private val almacen: EstadoCuenta,
+    private val reloj: Reloj,
+    estadoForzado: EstadoForzado,
+    private val sagas: RepositorioSagas,
+    private val ideas: RepositorioIdeas,
+    private val palabrasClave: RepositorioPoscreditos,
+    private val notas: RepositorioNotas,
+) : ViewModel() {
+
+    @Inject constructor(
+        guardado: SavedStateHandle,
+        titulos: RepositorioTitulos,
+        repo: RepositorioTrakt,
+        apuntados: ApuntadoDao,
+        acciones: AccionesLista,
+        cola: ColaEscrituras,
+        almacen: EstadoCuenta,
+        reloj: Reloj,
+        estadoForzado: EstadoForzado,
+        sagas: RepositorioSagas,
+        ideas: RepositorioIdeas,
+        palabrasClave: RepositorioPoscreditos,
+        notas: RepositorioNotas,
+    ) : this(
+        guardado.toRoute<Ruta.Ficha>().let { ruta -> Tipo.entries.first { it.tmdb == ruta.tipo } },
+        guardado.toRoute<Ruta.Ficha>().tmdbId,
+        titulos, repo, apuntados, acciones, cola, almacen, reloj, estadoForzado, sagas, ideas, palabrasClave, notas,
+    )
+
+    private val _poscreditos = MutableStateFlow<String?>(null)
+
+    /** «Escena poscréditos» y sus variantes (C6), solo en películas; null mientras llega, sin escena o si TMDB falla. */
+    val poscreditos: StateFlow<String?> = _poscreditos.asStateFlow()
+
+    private val _nota = MutableStateFlow<Float?>(null)
+
+    /** La nota de IMDb (de Cinemeta, como la tele); null mientras llega, sin nota o si Cinemeta falla. */
+    val nota: StateFlow<Float?> = _nota.asStateFlow()
+
+    /** La colección de TMDB de la película: null mientras llega, si no tiene o si TMDB falla. Las series no la piden. */
+    private val coleccion = MutableStateFlow<ColeccionTmdb?>(null)
+
+    /**
+     * La fila de la saga (C5). Vista es lo de Trakt (lo guardado de Ideas y lo último de Inicio), salvo lo marcado o
+     * desmarcado en el móvil que aún no ha subido, que manda, como en la hoja de acciones.
+     */
+    val saga: StateFlow<Saga?> = combine(coleccion, ideas.vistos(), cola.vistoPorSubir(), repo.inicio()) { coleccion, vistos, porSubir, inicio ->
+        coleccion ?: return@combine null
+        val ultimos = inicio?.ultimos.orEmpty().mapTo(HashSet()) { it.titulo.clave }
+        val vistas = coleccion.partes.mapNotNullTo(HashSet()) { parte ->
+            val clave = parte.titulo.clave
+            parte.titulo.ids.tmdb?.takeIf { porSubir[clave] ?: (clave in vistos || clave in ultimos) }
+        }
+        Sagas.componer(coleccion.nombre, coleccion.partes, vistas, reloj.ahora().atZone(MADRID).toLocalDate())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    private val forzado = estadoForzado.valor
+
+    /** La ficha pedida: null mientras llega; [Resultado.titulo] null si TMDB no la dio. */
+    private val ficha = MutableStateFlow<Resultado?>(null)
+
+    private val _apuntada = MutableStateFlow(false)
+
+    /** Tras apuntar, true mientras haya que enseñar el aviso «Apuntada en Mi lista». */
+    val apuntada: StateFlow<Boolean> = _apuntada.asStateFlow()
+
+    private val clave = Titulo(tipo, Ids(tmdbId), "").clave
+
+    private val lista = combine(
+        repo.pendientes(), apuntados.todas(), repo.listasGuardadas(), cola.clavesPorSubir(),
+    ) { pendientes, locales, guardado, porSubir ->
+        DeLista(
+            pendientes.firstOrNull { it.titulo.clave == clave },
+            // La más reciente del título manda, como en Mi lista.
+            locales.map { it.aDominio() }.filter { it.clave == clave }.maxByOrNull { it.fecha },
+            guardado,
+            sinSubir = clave in porSubir,
+        )
+    }
+
+    private val aviso = combine(almacen.servicio, almacen.caducada) { sesion, caducada ->
+        when {
+            forzado == "sintrakt" || sesion == null -> AvisoTrakt.SIN_VINCULAR
+            caducada -> AvisoTrakt.CADUCADA
+            else -> null
+        }
+    }
+
+    /** Lo de este título en Seguir viendo, para «termina a las»; sin Inicio guardado, nada (la ficha no lo espera). */
+    private val enCurso = repo.inicio()
+        .map { inicio -> inicio?.enCurso.orEmpty().firstOrNull { it.titulo.clave == clave } }
+        .onStart { emit(null) }
+
+    val estado: StateFlow<EstadoFicha> = when (forzado) {
+        "cargando" -> flowOf(EstadoFicha.Cargando)
+        "error" -> flowOf(EstadoFicha.Error(ERROR))
+        else -> combine(ficha, lista, aviso, enCurso) { ficha, lista, aviso, enCurso ->
+            when {
+                ficha == null -> EstadoFicha.Cargando
+                ficha.titulo == null -> EstadoFicha.Error(ERROR)
+                else -> datos(ficha.titulo, lista, aviso).copy(enCurso = enCurso)
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), EstadoFicha.Cargando)
+
+    init {
+        if (forzado != "cargando" && forzado != "error") reintentar()
+    }
+
+    /** Pide la ficha a TMDB (o a la caché) y, en una película, su saga y su escena poscréditos si aún no las tiene. */
+    fun reintentar() {
+        ficha.value = null
+        viewModelScope.launch {
+            val titulo = titulos.ficha(tipo, tmdbId)
+            // El vacío de las capturas: la ficha con lo poco que se sabe sin TMDB.
+            ficha.value = Resultado(if (forzado == "vacio") titulo?.let { Titulo.minimo(it.tipo, it.ids, it.titulo, it.anio) } else titulo)
+            if (titulo != null && _nota.value == null && forzado != "vacio") _nota.value = notas.imdb(titulo)
+        }
+        if (tipo == Tipo.PELICULA && coleccion.value == null && forzado != "vacio") {
+            viewModelScope.launch {
+                val encontrada = sagas.coleccion(tmdbId)
+                coleccion.value = encontrada
+                if (encontrada != null && encontrada.partes.size >= 2) refrescarVistos()
+            }
+        }
+        if (tipo == Tipo.PELICULA && _poscreditos.value == null && forzado != "vacio") {
+            viewModelScope.launch { _poscreditos.value = palabrasClave.palabras(tmdbId)?.let(Poscreditos::texto) }
+        }
+    }
+
+    /**
+     * Lo visto de la saga sale de lo guardado de Ideas, que solo se refresca al abrir Ideas: si es de otro día (o no
+     * hay nada), se pide una vez, como la tele, que lo lee de Trakt. Sin red o con un fallo, se queda lo guardado.
+     */
+    private suspend fun refrescarVistos() {
+        // Lo visto de la saga es de Trakt (Ideas): con SIMKL, como sin cuenta.
+        if (almacen.servicio.first() != Servicio.TRAKT || almacen.caducada.first()) return
+        try {
+            ideas.refrescarSiToca()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
+    fun marcarVisto() = conTitulo { acciones.marcarVisto(it) }
+
+    fun quitar() = conTitulo { acciones.quitar(it) }
+
+    /** Apunta el título en Mi lista. */
+    fun apuntar() {
+        conTitulo {
+            acciones.apuntar(it)
+            _apuntada.value = true
+        }
+    }
+
+    /** El aviso de [apuntada] ya se ha enseñado. */
+    fun olvidarApuntada() {
+        _apuntada.value = false
+    }
+
+    private fun conTitulo(accion: suspend (Titulo) -> Unit) {
+        val titulo = ficha.value?.titulo ?: return
+        viewModelScope.launch { accion(titulo) }
+    }
+
+    private fun datos(titulo: Titulo, lista: DeLista, aviso: AvisoTrakt?): EstadoFicha.Datos {
+        val pendiente = lista.local?.takeIf { it.estado == EstadoApuntado.PENDIENTE }
+        // Vista o quitada en el móvil: fuera, aunque Trakt aún la tenga, mientras su baja espera en la cola.
+        val oculta = lista.local != null && pendiente == null
+        val apuntadaAqui = pendiente != null && pendiente.aunNoLeida(lista.guardado, lista.sinSubir)
+        val enSeguimiento = lista.pendiente != null && !(oculta && lista.sinSubir)
+        return EstadoFicha.Datos(
+            titulo = titulo,
+            apuntado = pendiente,
+            enPendientes = enSeguimiento || apuntadaAqui,
+            aviso = aviso,
+        )
+    }
+
+    private data class Resultado(val titulo: Titulo?)
+
+    private data class DeLista(
+        val pendiente: Pendiente?,
+        val local: Apuntado?,
+        val guardado: Guardado?,
+        val sinSubir: Boolean,
+    )
+
+    private companion object {
+        const val ERROR = "No se ha podido leer la ficha de TMDB. Comprueba la conexión."
+        val MADRID: ZoneId = ZoneId.of("Europe/Madrid")
+    }
+}

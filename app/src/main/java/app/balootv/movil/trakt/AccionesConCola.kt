@@ -1,0 +1,187 @@
+package app.balootv.movil.trakt
+
+import app.balootv.movil.datos.AccionesSoloRoom
+import app.balootv.movil.datos.HistorialDao
+import app.balootv.movil.datos.ApuntadoDao
+import app.balootv.movil.dominio.AccionTitulo
+import app.balootv.movil.dominio.AccionesLista
+import app.balootv.movil.dominio.AccionesTitulo
+import app.balootv.movil.dominio.AnadirPendiente
+import app.balootv.movil.dominio.EnCurso
+import app.balootv.movil.dominio.EstadoTitulo
+import app.balootv.movil.dominio.Ids
+import app.balootv.movil.dominio.MarcarEpisodioVisto
+import app.balootv.movil.dominio.MarcarSerieVista
+import app.balootv.movil.dominio.MarcarVisto
+import app.balootv.movil.dominio.OpcionesTitulo
+import app.balootv.movil.dominio.Quitar
+import app.balootv.movil.dominio.QuitarDeSeguirViendo
+import app.balootv.movil.dominio.QuitarVisto
+import app.balootv.movil.dominio.Reloj
+import app.balootv.movil.dominio.Servicio
+import app.balootv.movil.dominio.Tipo
+import app.balootv.movil.dominio.Titulo
+import app.balootv.movil.episodios.RepositorioEpisodios
+import app.balootv.movil.episodios.paraEnsenar
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.withContext
+import java.time.temporal.ChronoUnit
+import javax.inject.Inject
+
+/**
+ * Las acciones de Mi lista y la ficha: primero cambian el móvil ([AccionesSoloRoom]), después dejan la escritura en
+ * la cola y programan la subida. «Visto» en una película va al historial y la quita de las listas; en una serie solo
+ * la quita. Lo que solo está en la lista de seguimiento (de la tele) también se quita, y lo que Trakt ya tiene se
+ * quita de allí aunque se haya vuelto a apuntar sin red ([listas]).
+ *
+ * Nada de esto se cancela a medias: si la pantalla se cierra justo después de pulsar, lo de Room y la cola quedan
+ * a la vez (la cola puede estar esperando a que suba una operación).
+ */
+class AccionesConCola @Inject constructor(
+    private val local: AccionesSoloRoom,
+    private val cola: ColaEscrituras,
+    private val subida: ProgramadorSubida,
+    private val reloj: Reloj,
+    private val listas: ListasDeTrakt,
+) : AccionesLista {
+
+    /** Lo guarda en el móvil y encola `AnadirPendiente` (la lista de seguimiento de Trakt). */
+    override suspend fun apuntar(titulo: Titulo) = sinCancelar {
+        val apuntado = local.guardar(titulo)
+        cola.encolar(AnadirPendiente(apuntado.tipo, apuntado.tmdbId))
+        subida.programar()
+    }
+
+    override suspend fun marcarVisto(titulo: Titulo) = sinCancelar {
+        local.marcarVisto(titulo)
+        val tmdbId = titulo.ids.tmdb ?: return@sinCancelar
+        if (titulo.tipo == Tipo.PELICULA) {
+            cola.encolar(MarcarVisto(titulo.tipo, tmdbId, reloj.ahora().truncatedTo(ChronoUnit.SECONDS)))
+            // En SIMKL, verla la saca sola de «Plan to watch»; quitarla la borraría de la biblioteca, vista incluida.
+            if (cola.servicio() == Servicio.SIMKL) return@sinCancelar subida.programar()
+        }
+        cola.encolar(Quitar(titulo.tipo, tmdbId), enTrakt = listas.tiene(titulo.clave))
+        subida.programar()
+    }
+
+    override suspend fun quitar(titulo: Titulo) = sinCancelar {
+        local.quitar(titulo)
+        val tmdbId = titulo.ids.tmdb ?: return@sinCancelar
+        cola.encolar(Quitar(titulo.tipo, tmdbId), enTrakt = listas.tiene(titulo.clave))
+        subida.programar()
+    }
+
+    private suspend fun sinCancelar(bloque: suspend () -> Unit) = withContext(NonCancellable) { bloque() }
+}
+
+/**
+ * La hoja de la pulsación larga. Las opciones salen de lo guardado: Mi lista (las listas de Trakt y lo apuntado aquí
+ * sin subir), lo visto (Ideas y lo último visto de Inicio) y «Seguir viendo» (lo que está a medias y los siguientes que
+ * ha encontrado Inicio, [SiguientesEncontrados]). Al aplicar, primero el móvil (Room, Inicio
+ * e Ideas) y después la cola. Marcar vista una película o un episodio de «Seguir viendo» también borra su entrada de
+ * reproducción: si no, la tarjeta seguiría ahí. Una serie entera vista o una película vista salen de las listas, como
+ * «Visto» en Mi lista.
+ */
+class AccionesTituloConCola @Inject constructor(
+    private val lista: AccionesLista,
+    private val cola: ColaEscrituras,
+    private val subida: ProgramadorSubida,
+    private val reloj: Reloj,
+    private val trakt: RepositorioTrakt,
+    private val ideas: RepositorioIdeas,
+    private val apuntados: ApuntadoDao,
+    private val historial: HistorialDao,
+    private val siguientes: SiguientesEncontrados,
+    private val episodios: RepositorioEpisodios,
+) : AccionesTitulo {
+
+    /**
+     * Las opciones al momento y, si hay episodio que marcar, otra vez con su número de la tele en cuanto se sabe (si no
+     * se sabe o falla, se queda el de Trakt). Lo que se escribe sigue siendo `MarcarEpisodio.episodio`, el de Trakt.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun opciones(titulo: Titulo): Flow<List<AccionTitulo>> = opcionesGuardadas(titulo).transformLatest { opciones ->
+        emit(opciones)
+        val marcar = opciones.filterIsInstance<AccionTitulo.MarcarEpisodio>().firstOrNull() ?: return@transformLatest
+        val enTele = episodios.paraEnsenar(titulo, marcar.episodio).takeIf { it != marcar.episodio } ?: return@transformLatest
+        emit(opciones.map { if (it == marcar) marcar.copy(enTele = enTele) else it })
+    }
+
+    private fun opcionesGuardadas(titulo: Titulo): Flow<List<AccionTitulo>> = combine(
+        combine(trakt.inicio(), siguientes.porVisto, ::Pair),
+        trakt.pendientes(),
+        apuntados.pendientes(),
+        combine(ideas.vistos(), cola.vistoPorSubir(), enHistorial(titulo), ::Triple),
+    ) { (inicio, encontrados), pendientes, locales, (vistos, porSubir, visto) ->
+        val clave = titulo.clave
+        val enLista = pendientes.any { it.titulo.clave == clave } ||
+            locales.any { Titulo.minimo(it.tipo, Ids(it.tmdbId), "", null).clave == clave }
+        // Lo marcado o desmarcado en el móvil manda sobre lo guardado de Trakt hasta que suba.
+        // Lo visto sale de Ideas, del historial guardado o de lo último visto de Inicio: con que lo sepa uno basta.
+        val vista = porSubir[clave] ?: (clave in vistos || visto || inicio?.ultimos.orEmpty().any { it.titulo.clave == clave })
+        // El siguiente está en Seguir viendo si Inicio lo encontró para lo visto que tiene guardado ahora.
+        val conSiguiente = inicio?.vistoHasta.orEmpty().any { it.titulo.clave == clave && (clave to it.episodio) in encontrados }
+        OpcionesTitulo.para(titulo, EstadoTitulo(enLista, vista, enCurso(inicio?.enCurso.orEmpty(), clave), conSiguiente))
+    }
+
+    override suspend fun aplicar(titulo: Titulo, accion: AccionTitulo) = withContext(NonCancellable) {
+        val tmdbId = titulo.ids.tmdb ?: return@withContext
+        val enCurso = enCurso(trakt.inicio().first()?.enCurso.orEmpty(), titulo.clave)
+        val ahora = reloj.ahora().truncatedTo(ChronoUnit.SECONDS)
+        when (accion) {
+            AccionTitulo.AnadirAMiLista -> return@withContext lista.apuntar(titulo)
+            AccionTitulo.QuitarDeMiLista -> return@withContext lista.quitar(titulo)
+            AccionTitulo.MarcarNoVista, AccionTitulo.MarcarSerieNoVista -> {
+                cola.encolar(QuitarVisto(titulo.tipo, tmdbId))
+                historial.borrarDeTitulo(titulo.tipo.name, tmdbId)
+                ideas.olvidarVisto(titulo)
+                trakt.quitarDeUltimos(titulo.clave)
+            }
+            AccionTitulo.MarcarVista -> {
+                lista.marcarVisto(titulo)
+                ideas.anotarVisto(titulo)
+                enCurso?.let { quitarDeSeguirViendo(titulo, tmdbId, it.playbackIds, ocultar = false) }
+            }
+            is AccionTitulo.MarcarEpisodio -> {
+                cola.encolar(MarcarEpisodioVisto(tmdbId, accion.episodio.temporada, accion.episodio.numero, ahora))
+                ideas.anotarVisto(titulo)
+                val id = enCurso?.takeIf { it.episodio == accion.episodio }?.playbackId
+                if (id != null) quitarDeSeguirViendo(titulo, tmdbId, listOf(id), ocultar = false)
+            }
+            AccionTitulo.MarcarSerie -> {
+                lista.marcarVisto(titulo)
+                cola.encolar(MarcarSerieVista(tmdbId, ahora))
+                ideas.anotarVisto(titulo)
+                enCurso?.let { quitarDeSeguirViendo(titulo, tmdbId, it.playbackIds, ocultar = false) }
+            }
+            AccionTitulo.QuitarDeSeguirViendo ->
+                quitarDeSeguirViendo(titulo, tmdbId, enCurso?.playbackIds.orEmpty(), ocultar = titulo.tipo == Tipo.SERIE)
+        }
+        subida.programar()
+    }
+
+    private suspend fun quitarDeSeguirViendo(titulo: Titulo, tmdbId: Int, ids: List<Long>, ocultar: Boolean) {
+        cola.encolar(QuitarDeSeguirViendo(titulo.tipo, tmdbId, ids, ocultar))
+        trakt.quitarDeSeguirViendo(titulo.clave)
+    }
+
+    /**
+     * Si el historial guardado tiene la película [titulo] (aunque Ideas aún no se haya cargado). De una serie no: un
+     * episodio visto no la hace vista.
+     */
+    private fun enHistorial(titulo: Titulo): Flow<Boolean> =
+        titulo.ids.tmdb?.takeIf { titulo.tipo == Tipo.PELICULA }?.let { historial.tieneTitulo(titulo.tipo.name, it) } ?: flowOf(false)
+
+    private fun enCurso(lista: List<EnCurso>, clave: String): EnCurso? = lista.firstOrNull { it.titulo.clave == clave }
+}
+
+/** Si la lista de seguimiento de Trakt guardada en el móvil tiene el título de esa `Titulo.clave`. */
+fun interface ListasDeTrakt {
+    suspend fun tiene(clave: String): Boolean
+}

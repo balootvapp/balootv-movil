@@ -1,0 +1,224 @@
+package app.balootv.movil.ui.ajustes
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import app.balootv.cerebro.servicio.Servicio
+import app.balootv.movil.descargas.RepositorioDescargas
+import app.balootv.movil.descargas.TextosDescargas
+import app.balootv.movil.preferencias.AlmacenPreferencias
+import app.balootv.movil.preferencias.CalidadDescarga
+import app.balootv.movil.preferencias.Preferencias
+import app.balootv.movil.ui.componentes.BotonPrincipal
+import app.balootv.movil.ui.componentes.BotonSecundario
+import app.balootv.movil.ui.componentes.Campo
+import app.balootv.movil.ui.componentes.Hoja
+import app.balootv.movil.ui.tema.Colores
+import app.balootv.movil.ui.tema.Texto
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import javax.inject.Inject
+
+@HiltViewModel
+class ReproduccionAjustesViewModel @Inject constructor(
+    private val almacen: AlmacenPreferencias,
+    private val descargas: RepositorioDescargas,
+) : ViewModel() {
+
+    /** Lo que ocupan las descargas, para la línea de «Descargas». */
+    val ocupado: StateFlow<Long?> = descargas.descargas
+        .map { withContext(Dispatchers.IO) { descargas.ocupado() } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val preferencias: StateFlow<Preferencias> =
+        almacen.preferencias.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Preferencias())
+
+    fun calidad(c: CalidadDescarga) {
+        viewModelScope.launch { almacen.calidadDescarga(c) }
+    }
+
+    fun soloWifi(si: Boolean) {
+        viewModelScope.launch {
+            almacen.soloWifi(si)
+            // Lo que esperaba wifi (o bajaba con datos) se vuelve a programar con la condición nueva.
+            descargas.seguirSiHace(reemplazar = true)
+        }
+    }
+}
+
+/**
+ * Ajustes › Servicios: una fila por servicio, los activos primero en su orden con su puesto y su estado; los demás,
+ * una línea («Real-Debrid · Sin clave»). Tocar uno abre sus acciones en una hoja (en la tablet, un panel).
+ */
+@Composable
+fun ColumnScope.SeccionServicios(claves: ClavesViewModel = hiltViewModel()) {
+    val estado by claves.servicio.collectAsStateWithLifecycle()
+    var elegido by rememberSaveable { mutableStateOf<Servicio?>(null) }
+    ExplicacionAjustes(
+        if (estado.activos.activos.size > 1) TextosFuentes.AYUDA_ORDEN
+        else "Pon la clave de tu servicio para poder reproducir y descargar; si tienes varios, se prueban en orden.",
+    )
+    GrupoAjustes {
+        estado.filas.forEachIndexed { i, s ->
+            if (i > 0) SeparadorAjustes(conIcono = false)
+            val puesto = estado.activos.puesto(s)
+            if (puesto == null) {
+                FilaAjuste("${s.nombre} · Sin clave", onClick = { elegido = s; claves.olvidarAviso() })
+            } else {
+                FilaAjuste(
+                    "${puesto + 1}.º · ${s.nombre}",
+                    TextosFuentes.estado(true, estado.estados[s]),
+                    onClick = { elegido = s; claves.olvidarAviso() },
+                )
+            }
+        }
+    }
+    Hoja(visible = elegido != null, onCerrar = { elegido = null }) {
+        elegido?.let { s ->
+            AccionesServicio(
+                s, estado,
+                onGuardar = { c -> claves.guardarClave(s, c) { if (it) elegido = null } },
+                onQuitar = { claves.quitar(s); elegido = null },
+                onMover = { paso -> claves.mover(s, paso) },
+                onEscribir = claves::olvidarAviso,
+            )
+        }
+    }
+}
+
+/**
+ * Lo que se puede hacer con un servicio: pegar la clave (sin clave, el campo sale ya abierto) o cambiarla, subirlo o
+ * bajarlo un puesto y quitarlo (en dos toques).
+ */
+@Composable
+private fun ColumnScope.AccionesServicio(
+    s: Servicio,
+    estado: EstadoServicios,
+    onGuardar: (String) -> Unit,
+    onQuitar: () -> Unit,
+    onMover: (Int) -> Unit,
+    onEscribir: () -> Unit,
+) {
+    val puesto = estado.activos.puesto(s)
+    val activo = puesto != null
+    var cambiando by rememberSaveable(s) { mutableStateOf(false) }
+    var nueva by rememberSaveable(s) { mutableStateOf("") }
+    LaunchedEffect(estado.activos) { nueva = ""; cambiando = false }
+    val vale = nueva.length >= TextosFuentes.LARGO_MINIMO && !estado.comprobando
+    val guardar = { if (vale) onGuardar(nueva) }
+
+    Texto(if (puesto != null) "${puesto + 1}.º · ${s.nombre}" else s.nombre, estilo = MaterialTheme.typography.titleLarge)
+    Texto(
+        if (activo) TextosFuentes.estado(true, estado.estados[s]) else "Sin clave. Pégala para usarlo.",
+        color = Colores.Texto2, estilo = MaterialTheme.typography.bodyMedium,
+    )
+    TextosFuentes.ayudaEstado(s, estado.estados[s])?.takeIf { activo }?.let {
+        Texto(it, color = Colores.Texto, estilo = MaterialTheme.typography.bodySmall)
+    }
+    if (!activo || cambiando) {
+        Campo(
+            nueva, { nueva = it.trim(); onEscribir() }, "Clave de ${s.nombre}",
+            capitalizacion = KeyboardCapitalization.None, teclado = KeyboardType.Password,
+            oculto = PasswordVisualTransformation(),
+            onListo = { guardar() },
+        )
+        Texto(TextosFuentes.ayudaClave(s), color = Colores.Texto3, estilo = MaterialTheme.typography.bodySmall)
+        when {
+            estado.comprobando ->
+                Texto("Comprobando la clave con ${s.nombre}…", color = Colores.Texto2, estilo = MaterialTheme.typography.bodySmall)
+            estado.aviso != null && estado.avisoDe == s ->
+                Texto(estado.aviso, color = Colores.Texto, estilo = MaterialTheme.typography.bodySmall)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BotonPrincipal("Guardar la clave", { guardar() }, habilitado = vale, modifier = Modifier.weight(1f))
+            if (cambiando) BotonSecundario("Cancelar", { cambiando = false; nueva = ""; onEscribir() }, Modifier.weight(1f))
+        }
+    } else {
+        BotonSecundario("Cambiar la clave", { cambiando = true }, Modifier.fillMaxWidth())
+        val varios = estado.activos.activos.size > 1
+        if (varios) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BotonSecundario(
+                    "Subir", { onMover(-1) }, Modifier.weight(1f).semantics { contentDescription = "Subir ${s.nombre} un puesto" },
+                    habilitado = puesto != 0,
+                )
+                BotonSecundario(
+                    "Bajar", { onMover(1) }, Modifier.weight(1f).semantics { contentDescription = "Bajar ${s.nombre} un puesto" },
+                    habilitado = puesto != estado.activos.activos.lastIndex,
+                )
+            }
+        }
+        if (!estado.comprobando) DosToques("Quitar ${s.nombre}", "Toca otra vez para quitarlo", onQuitar, Modifier.fillMaxWidth())
+    }
+}
+
+/** Ajustes › Fuentes: cuántas hay y, para cambiarlas, el texto con todas (el mismo bloque que la bienvenida). */
+@Composable
+fun ColumnScope.SeccionFuentes(claves: ClavesViewModel = hiltViewModel()) {
+    val servicio by claves.servicio.collectAsStateWithLifecycle()
+    val plantillas by claves.plantillas.collectAsStateWithLifecycle()
+    ExplicacionAjustes("Las direcciones de tus addons: de ahí salen las opciones para ver cada título.")
+    GrupoAjustes {
+        Bloque { BloqueFuentes(plantillas, servicio, claves::guardarFuentes) }
+    }
+}
+
+/**
+ * Ajustes › Descargas: la calidad (en el móvil, una fila que abre el menú; en el panel, las dos opciones), solo con
+ * wifi y lo que ocupan.
+ */
+@Composable
+fun ColumnScope.SeccionDescargas(menu: Boolean, viewModel: ReproduccionAjustesViewModel = hiltViewModel()) {
+    val prefs by viewModel.preferencias.collectAsStateWithLifecycle()
+    val ocupado by viewModel.ocupado.collectAsStateWithLifecycle()
+    ExplicacionAjustes("1080p ocupa mucho menos y en el móvil se ve igual; «La mejor» puede bajar 4K de 20 GB o más.")
+    val calidades = listOf(CalidadDescarga.HD to "1080p", CalidadDescarga.MEJOR to "La mejor")
+    if (menu) {
+        GrupoAjustes {
+            FilaConMenu(
+                "Calidad", calidades.first { it.first == prefs.calidadDescarga }.second, null,
+                opciones = calidades.map { it.second },
+                elegida = calidades.indexOfFirst { it.first == prefs.calidadDescarga },
+                onElegir = { viewModel.calidad(calidades[it].first) },
+            )
+            SeparadorAjustes(conIcono = false)
+            FilaInterruptor("Descargar solo con wifi", null, prefs.soloWifi, viewModel::soloWifi)
+        }
+    } else {
+        GrupoAjustes("Calidad") {
+            calidades.forEachIndexed { i, (c, nombre) ->
+                if (i > 0) SeparadorAjustes(conIcono = false)
+                FilaOpcion(nombre, prefs.calidadDescarga == c, { viewModel.calidad(c) })
+            }
+        }
+        GrupoAjustes { FilaInterruptor("Descargar solo con wifi", null, prefs.soloWifi, viewModel::soloWifi) }
+    }
+    ocupado?.takeIf { it > 0 }?.let {
+        ExplicacionAjustes("Las descargas ocupan ${TextosDescargas.tamano(it)}.")
+    }
+}
