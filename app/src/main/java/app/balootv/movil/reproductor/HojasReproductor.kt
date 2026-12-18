@@ -1,0 +1,182 @@
+package app.balootv.movil.reproductor
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import app.balootv.cerebro.fuentes.Puntuado
+import app.balootv.cerebro.reproduccion.AjusteImagen
+import app.balootv.cerebro.reproduccion.DesfaseSubtitulos
+import app.balootv.movil.ui.componentes.BotonSecundario
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import app.balootv.movil.ui.componentes.Hoja
+import app.balootv.movil.ui.componentes.Icono
+import app.balootv.movil.ui.componentes.Iconos
+import app.balootv.movil.ui.tema.Colores
+import app.balootv.movil.ui.tema.Formas
+import app.balootv.movil.ui.tema.Texto
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import app.balootv.cerebro.fuentes.ListasFuentes
+import app.balootv.movil.ui.componentes.ListaDeFuentes
+
+enum class HojaReproductor { AUDIO, SUBTITULOS, IMAGEN, FUENTES }
+
+/** Las hojas del reproductor: audio, subtítulos (solo castellano), imagen (`AjusteImagen`) y «Cambiar fuente». */
+@Composable
+fun HojasReproductor(
+    hoja: HojaReproductor?,
+    e: EstadoReproductor,
+    onCerrar: () -> Unit,
+    onAudio: (String) -> Unit,
+    onSubtitulos: (String) -> Unit,
+    onFuente: (Puntuado) -> Unit,
+    onAdelantar: () -> Unit = {},
+    onRetrasar: () -> Unit = {},
+    onRestablecer: () -> Unit = {},
+    onImagen: (AjusteImagen) -> Unit = {},
+    onReintentarLista: () -> Unit = {},
+) {
+    Hoja(visible = hoja == HojaReproductor.AUDIO, onCerrar = onCerrar) {
+        Titulo("Audio")
+        e.audios.forEach { o -> FilaHoja(o.texto, null, o.elegida) { onAudio(o.clave) } }
+    }
+    Hoja(visible = hoja == HojaReproductor.SUBTITULOS, onCerrar = onCerrar) {
+        Titulo("Subtítulos")
+        val (apartadas, buenas) = e.subtitulos.partition { it.apartada }
+        buenas.forEach { o -> FilaHoja(o.texto, null, o.elegida, origen = o.origen) { onSubtitulos(o.clave) } }
+        if (buenas.size <= 1) {
+            Texto(
+                "Esta fuente no trae subtítulos en castellano y no se han encontrado descargados que lo sean.",
+                color = Colores.Texto2,
+                estilo = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(vertical = 8.dp),
+            )
+        }
+        // Lo hecho con traductor: al final y separado, por si no hay otra cosa; nunca se pone solo. Lo latino no sale.
+        if (apartadas.isNotEmpty()) {
+            Texto(
+                "Si no hay otra cosa",
+                color = Colores.Texto2,
+                estilo = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.padding(top = 16.dp, bottom = 4.dp),
+            )
+            apartadas.forEach { o -> FilaHoja(o.texto, null, o.elegida, origen = o.origen) { onSubtitulos(o.clave) } }
+        }
+        if (e.subtitulos.size > 1) Sincronizar(e.desfaseSubtitulosMs, onAdelantar, onRetrasar, onRestablecer)
+    }
+    Hoja(visible = hoja == HojaReproductor.IMAGEN, onCerrar = onCerrar) {
+        Titulo(AjusteImagen.TITULO)
+        AjusteImagen.entries.forEach { a -> FilaHoja(a.nombre, a.explicacion, a == e.ajusteImagen) { onImagen(a) } }
+        Texto(
+            "También puedes pellizcar la imagen: abre los dedos para rellenar y ciérralos para ajustar.",
+            color = Colores.Texto2,
+            estilo = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(vertical = 8.dp),
+        )
+    }
+    Hoja(visible = hoja == HojaReproductor.FUENTES, onCerrar = onCerrar) {
+        Titulo("Cambiar fuente")
+        // Con el enlace elegido en la ficha, la lista llega un poco después.
+        if (e.fuentes.isEmpty() && e.listaFallida) {
+            // Sin red o con las fuentes caídas: se dice y se deja volver a buscar.
+            Texto(
+                "No se ha podido traer la lista de fuentes. Sigue sonando la que elegiste.",
+                color = Colores.Texto2,
+                estilo = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(vertical = 8.dp),
+            )
+            BotonSecundario("Reintentar", onReintentarLista, Modifier.fillMaxWidth())
+        } else if (e.fuentes.isEmpty()) {
+            Texto(
+                // Vacía sin buscar: la única que había se quitó por no traer castellano (aviso de idioma).
+                if (e.buscandoFuentes) "Buscando las fuentes de este título…" else "No hay otras fuentes para este título.",
+                color = Colores.Texto2,
+                estilo = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(vertical = 8.dp),
+            )
+        }
+        // La que suena, con el audio de verdad (el nombre de la publicación a veces lo dice mal).
+        val lista = remember(e.fuentes, e.recomendada, e.urlFuente, e.variosServicios, e.servicio, e.anime, e.audioFuente, e.grupoAnterior) {
+            ListasFuentes.de(e.fuentes, e.recomendada, e.urlFuente, e.variosServicios, e.servicio, e.anime, e.audioFuente, e.grupoAnterior)
+        }
+        ListaDeFuentes(lista, onElegir = { onFuente(it.fuente) })
+    }
+}
+
+/**
+ * Los subtítulos a mano: adelantar o retrasar en pasos de 0,25 s, con el valor a la vista. La hoja no se cierra al
+ * tocar, para ir probando mientras se oye el vídeo.
+ */
+@Composable
+private fun Sincronizar(desfaseMs: Long, onAdelantar: () -> Unit, onRetrasar: () -> Unit, onRestablecer: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Texto(DesfaseSubtitulos.TITULO, estilo = MaterialTheme.typography.titleMedium)
+        Texto(DesfaseSubtitulos.AYUDA, color = Colores.Texto2, estilo = MaterialTheme.typography.bodyMedium)
+        Texto(
+            DesfaseSubtitulos.texto(desfaseMs), estilo = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BotonSecundario(DesfaseSubtitulos.ADELANTAR, onAdelantar, Modifier.weight(1f), pie = "0,25 s antes")
+            BotonSecundario(DesfaseSubtitulos.RETRASAR, onRetrasar, Modifier.weight(1f), pie = "0,25 s después")
+        }
+        BotonSecundario(DesfaseSubtitulos.RESTABLECER, onRestablecer, Modifier.fillMaxWidth(), habilitado = desfaseMs != 0L)
+    }
+}
+
+@Composable
+private fun Titulo(texto: String) {
+    Texto(texto, estilo = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 8.dp))
+}
+
+/** Una fila de las hojas del reproductor: texto, pie y la marca si es la elegida. */
+@Composable
+internal fun FilaHoja(texto: String, pie: String?, elegida: Boolean, origen: String? = null, onClick: () -> Unit) {
+    // Con muchas pistas, la elegida puede quedar abajo: al abrir la hoja, la lista se desplaza hasta ella.
+    val traer = remember { BringIntoViewRequester() }
+    if (elegida) LaunchedEffect(Unit) {
+        withFrameNanos { }
+        traer.bringIntoView()
+    }
+    Row(
+        Modifier
+            .bringIntoViewRequester(traer)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(Formas.Pequeno))
+            .clickable(role = Role.RadioButton, onClick = onClick)
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Texto(texto, estilo = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            pie?.let { Texto(it, color = Colores.Texto2, estilo = MaterialTheme.typography.bodySmall, maxLines = 1) }
+        }
+        // De dónde sale un subtítulo, en una palabra y apagada: se sabe sin quitarle sitio al nombre.
+        origen?.let { Texto(it, color = Colores.Texto3, estilo = MaterialTheme.typography.bodySmall, maxLines = 1, modifier = Modifier.padding(start = 12.dp)) }
+        Spacer(Modifier.width(12.dp))
+        if (elegida) Icono(Iconos.Hecho, "Elegida", tamano = 20.dp) else Spacer(Modifier.size(20.dp))
+    }
+}
